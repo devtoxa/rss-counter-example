@@ -1,0 +1,110 @@
+name: RSS Counter
+
+# Loop mode: one long-running job increments the counter every 5 minutes
+# and commits feed.xml, instead of relying on GitHub's schedule trigger
+# (which can be delayed or dropped). Before the job hits the 6-hour limit
+# it dispatches the next loop run, so the chain continues indefinitely.
+# The hourly schedule below is only a watchdog that restarts the loop if
+# it ever dies; the concurrency group prevents duplicate loops.
+
+on:
+  workflow_dispatch:
+    inputs:
+      immediate:
+        description: "Increment right away instead of waiting for the next 5-minute boundary"
+        type: boolean
+        default: true
+  schedule:
+    # Watchdog only (UTC). If a loop is already running, this run waits
+    # in the concurrency queue and effectively becomes the next loop.
+    - cron: "17 * * * *"
+
+permissions:
+  contents: write # commit counter.txt and feed.xml back
+  actions: write # dispatch the next loop run before this one ends
+
+concurrency:
+  group: rss-counter
+  cancel-in-progress: false
+
+jobs:
+  update-feed:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355 # GitHub's hard job limit is 360
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Loop - increment counter every 5 minutes
+        env:
+          REPO_URL: https://github.com/${{ github.repository }}
+          FEED_URL: https://raw.githubusercontent.com/${{ github.repository }}/${{ github.ref_name }}/feed.xml
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_IMMEDIATE: ${{ inputs.immediate }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          CYCLE=300          # 5 minutes between increments
+          OFFSET=120         # align to :02, :07, :12, ... (UTC)
+          LOOP_MINUTES=348   # stop and hand off before the job timeout
+          END=$(( $(date +%s) + LOOP_MINUTES * 60 ))
+
+          seconds_to_boundary() {
+            local now wait
+            now=$(date +%s)
+            wait=$(( (OFFSET - now % CYCLE + CYCLE) % CYCLE ))
+            if [ "$wait" -eq 0 ]; then wait=$CYCLE; fi
+            echo "$wait"
+          }
+
+          increment_and_push() {
+            local attempt
+            for attempt in 1 2 3; do
+              # Always start from the published state so the counter
+              # continues correctly even if something else committed.
+              git fetch origin main && git reset --hard origin/main
+              python3 generate_feed.py
+              git add counter.txt feed.xml
+              if git diff --cached --quiet; then
+                echo "No changes to commit."
+                return 0
+              fi
+              git commit -m "chore: update RSS counter to $(cat counter.txt)"
+              if git push origin HEAD:main; then
+                echo "Pushed counter $(cat counter.txt) at $(date -u '+%H:%M:%S UTC')"
+                return 0
+              fi
+              echo "Push failed (attempt $attempt), retrying in 10s..."
+              sleep 10
+            done
+            echo "Push failed after 3 attempts; will retry next cycle."
+            return 1
+          }
+
+          # Manual runs increment immediately; watchdog and hand-off runs
+          # wait for the next boundary so spacing stays at 5 minutes.
+          if [ "$EVENT_NAME" != "workflow_dispatch" ] || [ "$INPUT_IMMEDIATE" != "true" ]; then
+            WAIT=$(seconds_to_boundary)
+            echo "Waiting ${WAIT}s for the next 5-minute boundary..."
+            sleep "$WAIT"
+          fi
+
+          while [ "$(date +%s)" -lt "$END" ]; do
+            increment_and_push || true
+            WAIT=$(seconds_to_boundary)
+            if [ $(( $(date +%s) + WAIT )) -ge "$END" ]; then
+              break
+            fi
+            echo "Sleeping ${WAIT}s until the next increment..."
+            sleep "$WAIT"
+          done
+
+          # Hand off to the next loop run. It queues behind this job in
+          # the concurrency group and starts as soon as this one ends,
+          # waiting for the next boundary before its first increment.
+          echo "Loop budget reached; dispatching the next loop run..."
+          gh workflow run rss-counter.yml --ref main -f immediate=false \
+            || echo "Hand-off dispatch failed; the hourly watchdog will restart the loop."
